@@ -1,5 +1,10 @@
 # ESP32-Adaptive-Water-Filtration-Controller
 End-to-end embedded IoT water tank &amp; 3-stage adaptive filtration controller on ESP32 featuring ADS1115 ADC sensing, interrupt-driven flow metering, dual I2C OLED telemetry, and hardware failsafe overrides.
+## System Architecture
+![System Architecture](docs/architecture_diagram.png)
+
+## Hardware Prototype Setup
+![Prototype Setup](docs/prototype_setup.png)
 # Multi-Stage Smart Water Tank Monitoring & Adaptive Filtration System
 
 An embedded IoT water tank monitoring and multi-stage adaptive filtration control system built on the **ESP32** microcontroller. Instead of passing all incoming water continuously through every filter stage, the controller evaluates live water quality telemetry and dynamically routes flow between **filtration** and **bypass** lines—extending filter lifespan while ensuring water safety.
