@@ -1,0 +1,335 @@
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SH110X.h>
+#include <Adafruit_ADS1X15.h>
+
+/* ================= I2C SETUP ================= */
+#define I2C_FREQ 400000
+
+// Display 1 (Main - Water Level & Quality) on Pins 21, 22
+Adafruit_SH1106G display1(128, 64, &Wire, -1);
+
+// Display 2 (Status - Liters & Valves) on Pins 16, 17
+TwoWire I2C_Display2 = TwoWire(1);
+Adafruit_SH1106G display2(128, 64, &I2C_Display2, -1);
+
+#define OLED_ADDR 0x3C
+
+/* ================= ADS1115 ================= */
+Adafruit_ADS1115 ads;
+
+/* ================= PINS ================= */
+#define TDS_POWER_PIN 25
+#define TRIG_PIN 14
+#define ECHO_PIN 27
+#define PUMP_PIN 26
+
+// VALVES (Relays) - High = OPEN, Low = CLOSED
+#define valve1 4 // Turbidity Filter
+#define valve2 5 // Turbidity Bypass
+#define valve3 18 // TDS Filter
+#define valve4 19 // TDS Bypass
+#define valve5 23 // pH Filter
+#define valve6 33 // pH Bypass
+
+#define EMERGENCY 13
+
+// FLOW SENSORS (Note: Sensor 3 is now on Pin 32)
+#define SENSOR1_PIN 34
+#define SENSOR2_PIN 35
+#define SENSOR3_PIN 32
+
+/* ================= THRESHOLDS (QUALITY LIMITS) ================= */
+const float MAX_TURBIDITY = 50.0;
+const float MAX_TDS = 300.0;
+const float MIN_PH = 6.5;
+const float MAX_PH = 8.5;
+
+/* ================= VARIABLES ================= */
+float pulsesPerLiter = 450.0;
+volatile unsigned long pulseCount1 = 0;
+volatile unsigned long pulseCount2 = 0;
+volatile unsigned long pulseCount3 = 0;
+float totalLiters1 = 0, totalLiters2 = 0, totalLiters3 = 0;
+
+unsigned long lastSensorRead = 0;
+const unsigned long sensorInterval = 1000;
+
+// Screen Timers
+unsigned long lastScreen1Switch = 0;
+const unsigned long screen1Interval = 4000;
+bool showWaterScreen1 = true;
+
+unsigned long lastScreen2Switch = 0;
+const unsigned long screen2Interval = 5000;
+bool showLitersScreen2 = true;
+
+// Sensor Data
+float waterPercent = 0;
+float distanceEmpty = 28.0;
+float distanceFull = 4.0;
+float pH = 0, tds = 0, turbidity = 0;
+bool pumpON = false;
+
+// Filter Status Flags
+bool activeTurbidity = false;
+bool activeTDS = false;
+bool activePH = false;
+
+/* ================= INTERRUPTS ================= */
+void IRAM_ATTR pulseCounter1() { pulseCount1++; }
+void IRAM_ATTR pulseCounter2() { pulseCount2++; }
+void IRAM_ATTR pulseCounter3() { pulseCount3++; }
+
+/* ================= SETUP ================= */
+void setup() {
+Serial.begin(115200);
+
+// Pin Modes
+pinMode(TRIG_PIN, OUTPUT); pinMode(ECHO_PIN, INPUT);
+pinMode(PUMP_PIN, OUTPUT); pinMode(TDS_POWER_PIN, OUTPUT);
+
+pinMode(valve1, OUTPUT); pinMode(valve2, OUTPUT);
+pinMode(valve3, OUTPUT); pinMode(valve4, OUTPUT);
+pinMode(valve5, OUTPUT); pinMode(valve6, OUTPUT);
+
+pinMode(EMERGENCY, INPUT_PULLUP);
+pinMode(SENSOR1_PIN, INPUT);
+pinMode(SENSOR2_PIN, INPUT);
+pinMode(SENSOR3_PIN, INPUT);
+
+attachInterrupt(digitalPinToInterrupt(SENSOR1_PIN), pulseCounter1, FALLING);
+attachInterrupt(digitalPinToInterrupt(SENSOR2_PIN), pulseCounter2, FALLING);
+attachInterrupt(digitalPinToInterrupt(SENSOR3_PIN), pulseCounter3, FALLING);
+
+digitalWrite(PUMP_PIN, HIGH); // OFF (assuming HIGH relay trigger is OFF, or change if needed)
+digitalWrite(TDS_POWER_PIN, LOW);
+
+// Initialize I2C
+Wire.begin(21, 22);
+I2C_Display2.begin(16, 17, I2C_FREQ);
+
+// Init Hardware
+if(!display1.begin(OLED_ADDR, true)) { Serial.println("OLED1 Error"); while(1); }
+display1.clearDisplay(); display1.display();
+
+if(!display2.begin(OLED_ADDR, true)) { Serial.println("OLED2 Error"); while(1); }
+display2.clearDisplay(); display2.display();
+
+if(!ads.begin()) { Serial.println("ADS Error"); while(1); }
+ads.setGain(GAIN_ONE);
+
+Serial.println("SYSTEM READY");
+}
+
+/* ================= LOOP ================= */
+void loop() {
+
+// 1. EMERGENCY STOP CHECK
+if (digitalRead(EMERGENCY) == LOW) {
+emergencyStop();
+return; // Stops loop here
+}
+
+// 2. REGULAR TASKS
+readWaterLevel();
+controlPump();
+calculateFlowTotals();
+
+// 3. SENSOR READING & VALVE CONTROL (Every 1 Second)
+if (millis() - lastSensorRead >= sensorInterval) {
+lastSensorRead = millis();
+readSensorsADS();
+runFilterLogic(); // Updates Valves
+}
+
+// 4. UPDATE SCREENS
+updateScreen1Logic();
+updateScreen2Logic();
+}
+
+/* ================= LOGIC FUNCTIONS ================= */
+
+void emergencyStop() {
+digitalWrite(PUMP_PIN, LOW); // Force Pump OFF
+digitalWrite(valve1, LOW);
+digitalWrite(valve2, LOW);
+digitalWrite(valve3, LOW);
+digitalWrite(valve4, LOW);
+digitalWrite(valve5, LOW);
+digitalWrite(valve6, LOW);
+
+display1.clearDisplay();
+display1.setCursor(10, 25);
+display1.setTextSize(2);
+display1.println("STOPPED");
+display1.display();
+}
+
+void runFilterLogic() {
+// 1. TURBIDITY STAGE
+if (turbidity > MAX_TURBIDITY) {
+activeTurbidity = true;
+digitalWrite(valve1, HIGH); // Open Filter
+digitalWrite(valve2, LOW); // Close Bypass
+} else {
+activeTurbidity = false;
+digitalWrite(valve1, LOW); // Close Filter
+digitalWrite(valve2, HIGH); // Open Bypass
+}
+
+// 2. TDS STAGE
+if (tds > MAX_TDS) {
+activeTDS = true;
+digitalWrite(valve3, HIGH); // Open Filter
+digitalWrite(valve4, LOW); // Close Bypass
+} else {
+activeTDS = false;
+digitalWrite(valve3, LOW); // Close Filter
+digitalWrite(valve4, HIGH); // Open Bypass
+}
+
+// 3. pH STAGE
+if (pH < MIN_PH || pH > MAX_PH) {
+activePH = true;
+digitalWrite(valve5, HIGH); // Open Filter
+digitalWrite(valve6, LOW); // Close Bypass
+} else {
+activePH = false;
+digitalWrite(valve5, LOW); // Close Filter
+digitalWrite(valve6, HIGH); // Open Bypass
+}
+}
+
+void calculateFlowTotals() {
+noInterrupts();
+unsigned long p1 = pulseCount1;
+unsigned long p2 = pulseCount2;
+unsigned long p3 = pulseCount3;
+interrupts();
+totalLiters1 = p1 / pulsesPerLiter;
+totalLiters2 = p2 / pulsesPerLiter;
+totalLiters3 = p3 / pulsesPerLiter;
+}
+
+void readWaterLevel() {
+digitalWrite(TRIG_PIN, LOW); delayMicroseconds(2);
+digitalWrite(TRIG_PIN, HIGH); delayMicroseconds(10);
+digitalWrite(TRIG_PIN, LOW);
+long duration = pulseIn(ECHO_PIN, HIGH, 30000);
+if (duration == 0) return;
+float distance = duration * 0.034 / 2;
+waterPercent = map(distance, distanceEmpty, distanceFull, 0, 100);
+waterPercent = constrain(waterPercent, 0, 100);
+}
+
+void controlPump() {
+if (!pumpON && waterPercent <= 10) { digitalWrite(PUMP_PIN, LOW); pumpON = true; }
+if (pumpON && waterPercent >= 90) { digitalWrite(PUMP_PIN, HIGH); pumpON = false; }
+}
+
+void readSensorsADS() {
+digitalWrite(TDS_POWER_PIN, HIGH); delay(200);
+float vTDS = ads.readADC_SingleEnded(1) * 0.125 / 1000.0;
+digitalWrite(TDS_POWER_PIN, LOW); delay(100);
+
+float vPH = ads.readADC_SingleEnded(0) * 0.125 / 1000.0;
+float vTURB = ads.readADC_SingleEnded(2) * 0.125 / 1000.0;
+
+pH = 7.0 + ((2.50 - vPH) * 3.5);
+
+if (vTDS < 0.05) tds = 0;
+else tds = (133.42 * vTDS * vTDS * vTDS - 255.86 * vTDS * vTDS + 857.39 * vTDS) * 0.5;
+
+turbidity = map(ads.readADC_SingleEnded(2), 0, 24000, 100, 0);
+if(turbidity < 0) turbidity = 0;
+if(turbidity > 100) turbidity = 100;
+}
+
+/* ================= DISPLAY 1 (Quality) ================= */
+void updateScreen1Logic() {
+if (millis() - lastScreen1Switch >= screen1Interval) {
+lastScreen1Switch = millis();
+showWaterScreen1 = !showWaterScreen1;
+}
+if (showWaterScreen1) showWaterOLED();
+else showSensorOLED();
+}
+
+void showWaterOLED() {
+display1.clearDisplay();
+display1.setTextSize(1); display1.setTextColor(SH110X_WHITE);
+display1.setCursor(0, 0); display1.println("- WATER LEVEL -");
+display1.setTextSize(3); display1.setCursor(10, 20);
+display1.print((int)waterPercent); display1.setTextSize(2); display1.println("%");
+display1.setTextSize(1); display1.setCursor(0, 55);
+display1.print("Pump: "); display1.println(pumpON ? "ON" : "OFF");
+display1.display();
+}
+
+void showSensorOLED() {
+display1.clearDisplay();
+display1.setTextSize(1); display1.setTextColor(SH110X_WHITE);
+display1.setCursor(0, 0); display1.println("- WATER QUALITY -");
+display1.setCursor(0, 20); display1.print("pH: "); display1.println(pH, 1);
+display1.setCursor(0, 35); display1.print("TDS: "); display1.println(tds, 0);
+display1.setCursor(0, 50); display1.print("Turb: "); display1.print((int)turbidity); display1.println("%");
+display1.display();
+}
+
+/* ================= DISPLAY 2 (Status) ================= */
+void updateScreen2Logic() {
+if (millis() - lastScreen2Switch >= screen2Interval) {
+lastScreen2Switch = millis();
+showLitersScreen2 = !showLitersScreen2;
+}
+if (showLitersScreen2) displayLitersScreen();
+else displayValveStatusScreen();
+}
+
+void displayLitersScreen() {
+display2.clearDisplay();
+display2.setTextSize(1); display2.setTextColor(SH110X_WHITE);
+display2.setCursor(25, 0); display2.println("-- LITERS --");
+display2.setCursor(0, 15); display2.print("F1: "); display2.print(totalLiters1, 1); display2.println(" L");
+display2.setCursor(0, 32); display2.print("F2: "); display2.print(totalLiters2, 1); display2.println(" L");
+display2.setCursor(0, 49); display2.print("F3: "); display2.print(totalLiters3, 1); display2.println(" L");
+display2.display();
+}
+
+void displayValveStatusScreen() {
+display2.clearDisplay();
+display2.setTextSize(1); display2.setTextColor(SH110X_WHITE);
+
+// Header
+display2.setCursor(20, 0); display2.println("- STATUS -");
+
+// Show Active Filters (What is WRONG with the water)
+display2.setCursor(0, 15);
+display2.print("Active: ");
+
+if (!activeTurbidity && !activeTDS && !activePH) {
+display2.println("NONE (Clean)");
+} else {
+// List short names
+if (activeTurbidity) display2.print("Tur ");
+if (activeTDS) display2.print("TDS ");
+if (activePH) display2.print("pH ");
+display2.println("");
+}
+
+// Show Open Valves
+display2.setCursor(0, 35);
+display2.println("Open Valves:");
+display2.setCursor(0, 48);
+
+// Check digitalRead to see what is ACTUALLY High
+if(digitalRead(valve1)) display2.print("V1 ");
+if(digitalRead(valve2)) display2.print("V2 ");
+if(digitalRead(valve3)) display2.print("V3 ");
+if(digitalRead(valve4)) display2.print("V4 ");
+if(digitalRead(valve5)) display2.print("V5 ");
+if(digitalRead(valve6)) display2.print("V6 ");
+
+display2.display();
+}
